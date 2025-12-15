@@ -1,0 +1,1193 @@
+---
+title: "Model to Predict an Individual's Mental State"
+subtitle: "DA5030 - Machine Learning and Data Mining"
+author: "Vaishnavi Bhamre"
+date: "Fall 2025 Semester"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6
+)
+```
+
+## 1. Introduction
+
+## Business Understanding
+
+
+### 1.1 Project Overview
+
+This project aims to build predictive models for classifying individuals' mental health states based on social media usage patterns and lifestyle factors. The dataset contains information about users' demographic characteristics, social media behavior, and health-related variables.
+
+### 1.2 Methodology: CRISP-DM
+
+This project follows the **CRISP-DM (Cross-Industry Standard Process for Data Mining)** methodology:
+
+1. **Business Understanding**: Predict mental health states from social media usage
+2. **Data Understanding**: Explore data structure, quality, and distributions
+3. **Data Preparation**: Clean, transform, and engineer features
+4. **Modeling**: Build and train multiple classification models
+5. **Evaluation**: Compare models using appropriate metrics
+6. **Deployment**: Apply ensemble model to make predictions
+
+### 1.3 Prediction Target
+
+We are predicting the `mental_state` variable, which classifies individuals into three categories: "Healthy", "Stressed", and "At_Risk".
+
+### 1.4 Objectives
+
+1. Assess data quality and handle missing values, outliers, and class imbalance
+2. Perform exploratory data analysis and feature engineering
+3. Apply normalization and dimensionality reduction techniques
+4. Build and compare multiple classification models (Naive Bayes, Logistic Regression, Random Forest)
+5. Construct a stacked heterogeneous ensemble learner with a meta-learner
+6. Evaluate model performance using appropriate metrics
+
+## 2. Load Required Libraries
+
+```{r libraries}
+library(ggplot2)
+library(tidyr)
+library(corrplot)
+library(e1071)
+library(randomForest)
+library(caret)
+library(pROC)
+library(nnet)
+library(gbm)
+library(ipred)  # For bagging with treebag
+
+set.seed(123)
+```
+
+We load the necessary packages for data manipulation (tidyr), visualization (ggplot2, corrplot), and machine learning algorithms (e1071 for Naive Bayes, randomForest, caret for training framework, nnet for multinomial logistic regression, gbm for gradient boosting, and pROC for ROC analysis).
+
+## Data Understanding
+
+## 3. Data Loading and Initial Exploration
+
+### 3.1 Load Dataset
+
+```{r load-data}
+df <- read.csv("https://drive.google.com/uc?id=18FLT6buQYeBSH9CtHAgBEeB64Tg-oBhX&export=download", 
+               stringsAsFactors = FALSE)
+
+dim(df)
+```
+
+### 3.2 Data Structure
+
+```{r structure}
+str(df)
+```
+
+The dataset includes numeric variables (age, screen time, interactions, sleep hours, activity levels) and categorical variables (gender, platform, mental_state). Some variables like anxiety_level, stress_level, and mood_level appear to be direct mental health measures that may cause data leakage.
+
+### 3.3 Summary Statistics
+
+```{r summary}
+summary(df)
+```
+
+Summary statistics show the range and distribution of each variable. We can observe that numeric variables have reasonable ranges without obvious errors.
+
+### 3.4 First Few Rows
+
+```{r head}
+head(df, 10)
+```
+
+The first few rows show the structure of individual records, including person names (to be removed), dates, demographic information, and behavioral metrics.
+
+## 4. Data Quality Assessment
+
+### 4.1 Check for Missing Values
+
+```{r missing-values}
+na_counts <- colSums(is.na(df))
+na_counts
+
+hidden_na <- data.frame(
+  Column = names(df),
+  NA_string = sapply(df, function(x) sum(x == "NA", na.rm = TRUE)),
+  None_string = sapply(df, function(x) sum(x == "None", na.rm = TRUE)),
+  Empty_string = sapply(df, function(x) sum(x == "", na.rm = TRUE))
+)
+
+hidden_na[rowSums(hidden_na[, -1]) > 0, ]
+```
+
+The dataset is complete with no missing values (NA, "NA", "None", or empty strings). This is confirmed by checking both explicit NA values and hidden missing value encodings.
+
+### 4.2 Missing Data Imputation Experiment
+
+Since our dataset has no missing values, we simulate missing data to demonstrate imputation techniques and compare their effectiveness.
+
+```{r missing-data-simulation}
+set.seed(123)
+df_missing <- df
+
+numeric_cols_orig <- names(df)[sapply(df, is.numeric)]
+missing_rate <- 0.10
+
+for (col in numeric_cols_orig) {
+  n_missing <- round(nrow(df_missing) * missing_rate)
+  missing_idx <- sample(1:nrow(df_missing), n_missing)
+  df_missing[missing_idx, col] <- NA
+}
+
+colSums(is.na(df_missing))
+```
+
+We simulated 10% missing data in all numeric columns to demonstrate imputation methods. This creates approximately 500 missing values per numeric column.
+
+```{r imputation-methods}
+# Method 1: Mean Imputation
+df_mean_imputed <- df_missing
+for (col in numeric_cols_orig) {
+  col_mean <- mean(df_mean_imputed[[col]], na.rm = TRUE)
+  df_mean_imputed[[col]][is.na(df_mean_imputed[[col]])] <- col_mean
+}
+
+# Method 2: Median Imputation
+df_median_imputed <- df_missing
+for (col in numeric_cols_orig) {
+  col_median <- median(df_median_imputed[[col]], na.rm = TRUE)
+  df_median_imputed[[col]][is.na(df_median_imputed[[col]])] <- col_median
+}
+
+# Method 3: KNN Imputation
+df_knn_imputed <- df_missing
+df_for_knn <- df_missing[, numeric_cols_orig]
+preproc_knn <- preProcess(df_for_knn, method = "knnImpute")
+df_knn_result <- predict(preproc_knn, df_for_knn)
+df_knn_imputed[, numeric_cols_orig] <- df_knn_result
+```
+
+Three imputation methods are implemented: Mean imputation (replaces missing values with column mean), Median imputation (replaces with column median, more robust to outliers), and KNN imputation (uses K-nearest neighbors to estimate missing values based on similar observations).
+
+```{r imputation-comparison}
+all_missing <- is.na(df_missing[, numeric_cols_orig])
+original_vals <- as.matrix(df[, numeric_cols_orig])[all_missing]
+mean_vals <- as.matrix(df_mean_imputed[, numeric_cols_orig])[all_missing]
+median_vals <- as.matrix(df_median_imputed[, numeric_cols_orig])[all_missing]
+knn_vals <- as.matrix(df_knn_imputed[, numeric_cols_orig])[all_missing]
+
+imputation_rmse <- data.frame(
+  Method = c("Mean", "Median", "KNN"),
+  RMSE = c(
+    sqrt(mean((original_vals - mean_vals)^2)),
+    sqrt(mean((original_vals - median_vals)^2)),
+    sqrt(mean((original_vals - knn_vals)^2))
+  )
+)
+
+imputation_rmse
+```
+
+The RMSE comparison shows how accurately each method recovers the original values. Mean and median imputation performed similarly, while KNN had higher error in this dataset, suggesting weak feature correlations. For our analysis, we use the complete original dataset since it has no actual missing values.
+
+## Data Preparation
+
+### 4.3 Remove Non-Predictive Features
+
+```{r remove-nonpredictive}
+names(df)
+
+non_predictive_cols <- c("person_name", "date")
+df_clean <- df[, !(names(df) %in% non_predictive_cols)]
+
+names(df_clean)
+```
+
+We remove `person_name` (identifier with no predictive value) and `date` (timestamp that doesn't contribute to mental state prediction). These columns would add noise and potentially cause overfitting.
+
+### 4.4 Data Leakage Detection and Removal
+
+Data leakage occurs when features directly encode or are derived from the target variable, leading to artificially inflated model performance.
+
+```{r leakage-investigation}
+df_clean$mental_state_numeric <- as.numeric(as.factor(df_clean$mental_state))
+
+potential_leakage <- c("anxiety_level", "stress_level", "mood_level")
+
+cor_with_target <- sapply(potential_leakage, function(col) {
+  cor(df_clean[[col]], df_clean$mental_state_numeric)
+})
+
+data.frame(Variable = potential_leakage, Correlation = round(cor_with_target, 4))
+
+df_clean$mental_state_numeric <- NULL
+```
+
+The high correlations confirm that anxiety_level, stress_level, and mood_level are directly related to the mental_state target. These variables essentially define mental health status rather than predict it.
+
+```{r remove-leakage}
+leakage_cols <- c("anxiety_level", "stress_level", "mood_level")
+
+df_clean <- df_clean[, !(names(df_clean) %in% leakage_cols)]
+
+names(df_clean)
+ncol(df_clean)
+```
+
+We remove the three leakage variables. Including them would be circular reasoning - we would be using mental health indicators to predict mental health status. The cleaned dataset now has legitimate behavioral and demographic predictors.
+
+### 4.5 Convert Categorical Variables to Factors
+
+```{r convert-factors}
+categorical_cols <- c("gender", "platform", "mental_state")
+
+for (col in categorical_cols) {
+  if (col %in% names(df_clean)) {
+    df_clean[[col]] <- as.factor(df_clean[[col]])
+  }
+}
+
+sapply(df_clean[categorical_cols], levels)
+```
+
+Converting to factors ensures R treats these as categorical variables. Gender has 3 levels, platform has 7 social media platforms, and mental_state has our 3 target classes.
+
+## 5. Exploratory Data Analysis
+
+### 5.1 Target Variable Distribution
+
+```{r target-distribution}
+mental_counts <- table(df_clean$mental_state)
+mental_pct <- round(prop.table(mental_counts) * 100, 1)
+
+data.frame(
+  State = names(mental_counts),
+  Count = as.numeric(mental_counts),
+  Percentage = paste0(mental_pct, "%")
+)
+
+ggplot(df_clean, aes(x = mental_state, fill = mental_state)) +
+  geom_bar(alpha = 0.8) +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Distribution of Mental States", x = "Mental State", y = "Count") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+The target variable shows class distribution across the three mental states. We need to check if classes are balanced for proper model training.
+
+### 5.2 Numeric Variables Distribution
+
+```{r numeric-distribution, fig.height=8}
+numeric_cols <- names(df_clean)[sapply(df_clean, is.numeric)]
+
+df_numeric_long <- pivot_longer(
+  df_clean[, numeric_cols], 
+  cols = everything(), 
+  names_to = "variable", 
+  values_to = "value"
+)
+
+ggplot(df_numeric_long, aes(x = value, fill = variable)) +
+  geom_histogram(bins = 30, color = "white", alpha = 0.7) +
+  facet_wrap(~ variable, scales = "free", ncol = 3) +
+  scale_fill_brewer(palette = "Set3") +
+  labs(title = "Distribution of Numeric Variables", x = "Value", y = "Count") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+The histograms show the distribution of each numeric variable. Most variables show reasonable distributions. Screen time and social media time show right-skewed distributions typical of usage data.
+
+### 5.3 Normality Assessment
+
+```{r normality-tests}
+normality_results <- data.frame(
+  Variable = numeric_cols,
+  W_statistic = numeric(length(numeric_cols)),
+  p_value = numeric(length(numeric_cols)),
+  stringsAsFactors = FALSE
+)
+
+for (i in seq_along(numeric_cols)) {
+  col <- numeric_cols[i]
+  sample_data <- if (nrow(df_clean) > 5000) sample(df_clean[[col]], 5000) else df_clean[[col]]
+  test_result <- shapiro.test(sample_data)
+  normality_results$W_statistic[i] <- round(test_result$statistic, 4)
+  normality_results$p_value[i] <- test_result$p.value
+}
+
+normality_results$Is_Normal <- ifelse(normality_results$p_value > 0.05, "Yes", "No")
+normality_results
+```
+
+Shapiro-Wilk tests assess normality of each numeric variable. Most variables are non-normal (p < 0.05), which is acceptable for our chosen algorithms. Random Forest is non-parametric, Naive Bayes is robust to violations, and Logistic Regression doesn't strictly require normal predictors.
+
+### 5.4 Correlation Analysis
+
+```{r correlation}
+cor_matrix <- cor(df_clean[, numeric_cols], use = "complete.obs")
+
+corrplot(cor_matrix, 
+         method = "color", 
+         type = "upper",
+         addCoef.col = "black",
+         number.cex = 0.7,
+         tl.cex = 0.8,
+         title = "Correlation Matrix of Numeric Variables",
+         mar = c(0, 0, 2, 0))
+```
+
+Correlation matrix reveals strong multicollinearity: sleep_hours and physical_activity_min perfectly correlated (+1.0), daily_screen_time negatively correlated with both (-1.0). This suggests synthetic data. RF handles this well; LR may have unstable coefficients.
+
+### 5.5 Age Distribution by Mental State
+
+```{r age-analysis}
+ggplot(df_clean, aes(x = mental_state, y = age, fill = mental_state)) +
+  geom_boxplot(alpha = 0.7, outlier.shape = 21) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Age Distribution Across Mental States", x = "Mental State", y = "Age") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+aggregate(age ~ mental_state, data = df_clean, 
+          FUN = function(x) c(Mean = mean(x), SD = sd(x)))
+```
+
+Age shows clear separation between mental state groups. Younger individuals tend to be in the "Stressed" category, while older individuals are more likely to be "Healthy". This is a strong predictive feature.
+
+### 5.6 Platform Usage Analysis
+
+```{r platform-analysis}
+
+# Count users by gender and platform using base R
+platform_gender_table <- table(df$platform, df$gender)
+
+# Convert table directly to long format using as.data.frame
+df_long <- as.data.frame(platform_gender_table)
+
+# Rename columns for clarity
+colnames(df_long) <- c("Platform", "Gender", "Count")
+
+# Calculate percentages within each gender
+gender_totals <- aggregate(Count ~ Gender, data = df_long, FUN = sum)
+df_long$Percentage <- 0
+for(i in 1:nrow(df_long)) {
+  gender <- df_long$Gender[i]
+  total <- gender_totals$Count[gender_totals$Gender == gender]
+  df_long$Percentage[i] <- (df_long$Count[i] / total) * 100
+}
+
+# Define colors for each platform
+platform_colors <- c(
+  "Facebook" = "#4C72B0",
+  "Instagram" = "#DD8452",
+  "Snapchat" = "#55A868",
+  "TikTok" = "#C44E52",
+  "Twitter" = "#8172B2",
+  "WhatsApp" = "#937860",
+  "YouTube" = "#DA8BC3"
+)
+# Faceted Plot (clearest view of each gender separately)
+plot <- ggplot(df_long, aes(x = Platform, y = Percentage, fill = Platform)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = platform_colors) +
+  facet_wrap(~ Gender, ncol = 3) +
+  labs(
+    title = "Social Media Platform Usage Percentage by Gender",
+    subtitle = "Faceted view - Each gender shown separately",
+    x = "Platform",
+    y = "Percentage (%)",
+    fill = "Platform"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 14, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 10),
+    legend.position = "bottom",
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+    axis.text.y = element_text(size = 10),
+    axis.title = element_text(size = 12),
+    strip.text = element_text(size = 11, face = "bold")
+  )
+
+# Display the plots
+print(plot)
+```
+
+Different social media platforms show varying associations with mental states. This suggests platform choice may be predictive of mental health outcomes.
+
+## 6. Outlier Detection
+
+### 6.1 Z-Score Analysis
+
+```{r zscore-outliers}
+detect_outliers_zscore <- function(x, threshold = 3) {
+  z_scores <- (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
+  sum(abs(z_scores) > threshold, na.rm = TRUE)
+}
+
+outlier_summary <- data.frame(
+  Variable = numeric_cols,
+  Outlier_Count = sapply(numeric_cols, function(col) detect_outliers_zscore(df_clean[[col]])),
+  Percentage = sapply(numeric_cols, function(col) 
+    round(detect_outliers_zscore(df_clean[[col]]) / nrow(df_clean) * 100, 2))
+)
+
+outlier_summary
+```
+
+Z-score analysis identifies observations more than 3 standard deviations from the mean. Age has some outliers but they represent valid data points (elderly individuals). We retain all outliers as they are legitimate values.
+
+## 7. Feature Transformation
+
+### 7.1 Skewness Analysis and Transformation
+
+```{r skewness-analysis}
+# Calculate skewness for numeric variables
+calc_skewness <- function(x) {
+  n <- length(x)
+  m <- mean(x)
+  s <- sd(x)
+  sum((x - m)^3) / (n * s^3)
+}
+
+numeric_cols <- names(df_clean)[sapply(df_clean, is.numeric)]
+
+skewness_before <- data.frame(
+  Variable = numeric_cols,
+  Skewness = sapply(numeric_cols, function(col) round(calc_skewness(df_clean[[col]]), 3))
+)
+
+skewness_before
+```
+
+Skewness measures the asymmetry of distributions. Values between -0.5 and 0.5 are approximately symmetric. Values > 1 or < -1 indicate high skewness that may benefit from transformation.
+
+```{r log-transformation, fig.height=8}
+# Apply log transformation to right-skewed variables (skewness > 1.5)
+# Exclude age - it's naturally distributed and doesn't benefit from log transform
+# Log transformation is best for variables like counts, times, or monetary values
+
+skewed_vars <- skewness_before$Variable[abs(skewness_before$Skewness) > 1.5]
+
+# Remove age from transformation candidates - age has natural distribution
+skewed_vars <- skewed_vars[skewed_vars != "age"]
+
+if (length(skewed_vars) > 0) {
+  for (var in skewed_vars) {
+    new_var_name <- paste0(var, "_log")
+    df_clean[[new_var_name]] <- log1p(df_clean[[var]])  # log(1 + x) handles zeros
+  }
+  
+  # Show before/after comparison for transformed variables
+  par(mfrow = c(length(skewed_vars), 2))
+  for (var in skewed_vars) {
+    hist(df_clean[[var]], main = paste("Original:", var), 
+         xlab = var, col = "lightblue", breaks = 30)
+    hist(df_clean[[paste0(var, "_log")]], main = paste("Log-transformed:", var), 
+         xlab = paste0(var, "_log"), col = "lightgreen", breaks = 30)
+  }
+  par(mfrow = c(1, 1))
+} else {
+  # If no highly skewed variables, show message
+  "No variables with skewness > 1.5 (excluding age) - no log transformation applied"
+}
+
+# Calculate skewness after transformation
+if (length(skewed_vars) > 0) {
+  skewness_after <- data.frame(
+    Variable = paste0(skewed_vars, "_log"),
+    Skewness_After = sapply(paste0(skewed_vars, "_log"), 
+                            function(col) round(calc_skewness(df_clean[[col]]), 3))
+  )
+  skewness_after
+}
+```
+
+Log transformation reduces right skewness by compressing the right tail. We use log1p (log(1+x)) to handle zero values. We exclude age from transformation because: (1) age has a relatively uniform distribution, (2) age doesn't span multiple orders of magnitude, (3) log-transforming age would actually distort its natural interpretation. 
+
+```{r sqrt-transformation}
+# Square root transformation as alternative for moderately skewed data
+moderate_skew <- skewness_before$Variable[abs(skewness_before$Skewness) > 0.5 & 
+                                           abs(skewness_before$Skewness) <= 1]
+
+if (length(moderate_skew) > 0) {
+  for (var in moderate_skew) {
+    new_var_name <- paste0(var, "_sqrt")
+    df_clean[[new_var_name]] <- sqrt(df_clean[[var]])
+  }
+}
+
+names(df_clean)
+```
+
+Square root transformation is applied to moderately skewed variables (skewness between 0.5 and 1). This is a milder transformation than log, suitable for less extreme skewness.
+
+## 8. Feature Engineering
+
+### 8.1 Create Derived Features
+
+```{r feature-engineering}
+df_clean$screen_to_social_ratio <- df_clean$social_media_time_min / 
+  (df_clean$daily_screen_time_min + 1)
+
+df_clean$interaction_ratio <- df_clean$positive_interactions_count / 
+  (df_clean$negative_interactions_count + 1)
+
+df_clean$total_interactions <- df_clean$positive_interactions_count + 
+  df_clean$negative_interactions_count
+
+df_clean$activity_sleep_ratio <- df_clean$physical_activity_min / 
+  (df_clean$sleep_hours + 1)
+
+df_clean$age_group <- cut(df_clean$age, 
+                          breaks = c(0, 25, 40, 55, 100),
+                          labels = c("Young", "Adult", "Middle", "Senior"))
+
+names(df_clean)
+```
+
+We create five derived features: (1) screen_to_social_ratio captures proportion of screen time on social media, (2) interaction_ratio measures positive vs negative interaction balance, (3) total_interactions shows overall engagement level, (4) activity_sleep_ratio indicates lifestyle balance, (5) age_group categorizes age for potential non-linear effects.
+
+### 8.2 Preliminary Feature Importance
+
+```{r feature-importance-prelim}
+rf_quick <- randomForest(mental_state ~ ., data = df_clean, ntree = 100, importance = TRUE)
+
+importance_df <- data.frame(
+  Feature = rownames(importance(rf_quick)),
+  Importance = importance(rf_quick)[, "MeanDecreaseGini"]
+)
+importance_df <- importance_df[order(-importance_df$Importance), ]
+
+ggplot(importance_df, aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_bar(stat = "identity", fill = "steelblue", alpha = 0.8) +
+  coord_flip() +
+  labs(title = "Preliminary Feature Importance", x = "Feature", y = "Mean Decrease Gini") +
+  theme_minimal()
+```
+
+A quick Random Forest reveals which features are most important for prediction. After removing leakage variables, daily_screen_time_min and social_media_time_min emerge as top predictors, along with our engineered features.
+
+## 9. Dimensionality Reduction (PCA)
+
+### 9.1 Principal Component Analysis
+
+```{r pca-analysis}
+numeric_features <- df_clean[, sapply(df_clean, is.numeric)]
+numeric_scaled <- scale(numeric_features)
+
+pca_result <- prcomp(numeric_scaled, center = TRUE, scale. = TRUE)
+
+var_explained <- pca_result$sdev^2 / sum(pca_result$sdev^2)
+cumvar <- cumsum(var_explained)
+
+pca_variance <- data.frame(
+  PC = paste0("PC", 1:length(var_explained)),
+  Variance_Pct = round(var_explained * 100, 2),
+  Cumulative_Pct = round(cumvar * 100, 2)
+)
+
+head(pca_variance, 8)
+```
+
+PCA shows how variance is distributed across principal components. The first few components capture the majority of variance.
+
+```{r pca-visualization}
+plot(1:length(var_explained), var_explained * 100, type = "b", 
+     xlab = "Principal Component", ylab = "Variance Explained (%)",
+     main = "Scree Plot", pch = 19, col = "steelblue")
+abline(h = 10, col = "red", lty = 2)
+
+pca_scores <- as.data.frame(pca_result$x[, 1:2])
+pca_scores$mental_state <- df_clean$mental_state
+
+ggplot(pca_scores, aes(x = PC1, y = PC2, color = mental_state)) +
+  geom_point(alpha = 0.5) +
+  scale_color_brewer(palette = "Set1") +
+  labs(title = "PCA: First Two Principal Components", x = "PC1", y = "PC2") +
+  theme_minimal()
+```
+
+The scree plot shows variance explained by each component. The PCA biplot shows some separation between mental states in the reduced space. However, we retain original features for interpretability - understanding which specific behaviors predict mental health is more valuable than abstract principal components.
+
+## 10. Data Preparation for Modeling
+
+### 10.1 Class Balance Check
+
+```{r class-balance}
+class_dist <- table(df_clean$mental_state)
+class_dist
+
+balance_ratio <- max(class_dist) / min(class_dist)
+balance_ratio
+```
+
+We check if classes are balanced. A ratio greater than 1.5 indicates imbalance requiring special handling. We use stratified sampling and downsampling during cross-validation to address this.
+
+### 10.2 Train/Test Split
+
+```{r train-test-split}
+set.seed(123)
+
+train_index <- createDataPartition(df_clean$mental_state, p = 0.8, list = FALSE)
+
+train_data <- df_clean[train_index, ]
+test_data <- df_clean[-train_index, ]
+
+nrow(train_data)
+nrow(test_data)
+
+prop.table(table(train_data$mental_state))
+prop.table(table(test_data$mental_state))
+```
+
+We use stratified sampling (createDataPartition) to maintain class proportions in both sets. 80% goes to training (4001 observations) and 20% to testing (999 observations).
+
+### 10.3 Feature Scaling
+
+```{r feature-scaling}
+numeric_predictors <- names(train_data)[sapply(train_data, is.numeric)]
+
+train_means <- sapply(train_data[numeric_predictors], mean)
+train_sds <- sapply(train_data[numeric_predictors], sd)
+
+train_scaled <- train_data
+test_scaled <- test_data
+
+for (col in numeric_predictors) {
+  train_scaled[[col]] <- (train_data[[col]] - train_means[col]) / train_sds[col]
+  test_scaled[[col]] <- (test_data[[col]] - train_means[col]) / train_sds[col]
+}
+```
+
+Z-score standardization is applied using training set parameters only (to prevent data leakage). This is important for logistic regression convergence and ensures features are on comparable scales.
+
+## 11. Model Building
+
+### 11.1 Cross-Validation Setup
+
+```{r cv-setup}
+cv_control <- trainControl(
+  method = "cv",
+  number = 10,
+  classProbs = TRUE,
+  savePredictions = "final",
+  sampling = "down"
+)
+```
+
+We use 10-fold cross-validation with downsampling to handle class imbalance. Downsampling randomly reduces majority class size to match minority class during each fold, preventing bias toward majority class predictions.
+
+### 11.2 Model 1: Naive Bayes
+
+```{r naive-bayes}
+nb_model <- train(
+  mental_state ~ .,
+  data = train_data,
+  method = "naive_bayes",
+  trControl = cv_control
+)
+
+nb_pred <- predict(nb_model, test_data)
+nb_prob <- predict(nb_model, test_data, type = "prob")
+
+nb_conf <- confusionMatrix(nb_pred, test_data$mental_state)
+nb_conf$table
+nb_conf$overall["Accuracy"]
+nb_conf$byClass[, c("Sensitivity", "Specificity", "Precision", "F1")]
+```
+
+Naive Bayes assumes feature independence given the class. It's fast, works well with categorical features, and provides probability estimates. Despite its simplicity, it often performs surprisingly well.
+
+### 11.3 Model 2: Multinomial Logistic Regression
+
+```{r multinomial-logistic}
+multinom_model <- train(
+  mental_state ~ .,
+  data = train_scaled,
+  method = "multinom",
+  trControl = cv_control,
+  trace = FALSE,
+  MaxNWts = 5000
+)
+
+multinom_pred <- predict(multinom_model, test_scaled)
+multinom_prob <- predict(multinom_model, test_scaled, type = "prob")
+
+multinom_conf <- confusionMatrix(multinom_pred, test_scaled$mental_state)
+multinom_conf$table
+multinom_conf$overall["Accuracy"]
+multinom_conf$byClass[, c("Sensitivity", "Specificity", "Precision", "F1")]
+```
+
+Multinomial logistic regression extends binary logistic regression to multiple classes. It provides interpretable coefficients and probability estimates, making it valuable for understanding feature effects.
+
+### 11.4 Model 3: Random Forest
+
+```{r random-forest}
+rf_model <- train(
+  mental_state ~ .,
+  data = train_data,
+  method = "rf",
+  trControl = cv_control,
+  ntree = 300,
+  importance = TRUE
+)
+
+rf_pred <- predict(rf_model, test_data)
+rf_prob <- predict(rf_model, test_data, type = "prob")
+
+rf_conf <- confusionMatrix(rf_pred, test_data$mental_state)
+rf_conf$table
+rf_conf$overall["Accuracy"]
+rf_conf$byClass[, c("Sensitivity", "Specificity", "Precision", "F1")]
+```
+
+Random Forest builds multiple decision trees on bootstrap samples and aggregates predictions. It handles non-linear relationships, provides feature importance, and is robust to outliers. No scaling required.
+
+## 12. Stacked Heterogeneous Ensemble
+
+### 12.1 Understanding Stacking
+
+Stacking (stacked generalization) is an ensemble technique that uses a meta-learner to combine predictions from multiple base models. Unlike simple voting or averaging, the meta-learner learns the optimal way to weight and combine base model predictions.
+
+**Architecture:**
+- Level 0 (Base Models): Naive Bayes, Logistic Regression, Random Forest
+- Level 1 (Meta-Learner): Logistic Regression trained on base model predictions
+
+### 12.2 Generate Base Model Predictions for Stacking
+
+```{r stacking-base-predictions}
+# Get cross-validated predictions from base models for training the meta-learner
+# This prevents data leakage - we use CV predictions, not regular predictions
+
+nb_cv_pred <- nb_model$pred
+nb_cv_pred <- nb_cv_pred[order(nb_cv_pred$rowIndex), ]
+
+multinom_cv_pred <- multinom_model$pred
+multinom_cv_pred <- multinom_cv_pred[order(multinom_cv_pred$rowIndex), ]
+
+rf_cv_pred <- rf_model$pred
+rf_cv_pred <- rf_cv_pred[order(rf_cv_pred$rowIndex), ]
+
+# Create meta-features from cross-validated probability predictions
+meta_train <- data.frame(
+  nb_AtRisk = nb_cv_pred$At_Risk,
+  nb_Healthy = nb_cv_pred$Healthy,
+  nb_Stressed = nb_cv_pred$Stressed,
+  multinom_AtRisk = multinom_cv_pred$At_Risk,
+  multinom_Healthy = multinom_cv_pred$Healthy,
+  multinom_Stressed = multinom_cv_pred$Stressed,
+  rf_AtRisk = rf_cv_pred$At_Risk,
+  rf_Healthy = rf_cv_pred$Healthy,
+  rf_Stressed = rf_cv_pred$Stressed,
+  actual = train_data$mental_state
+)
+
+head(meta_train)
+```
+
+We extract cross-validated predictions from each base model. Using CV predictions prevents information leakage - the meta-learner never sees predictions on data used to train the base models. Each base model contributes 3 probability columns (one per class).
+
+### 12.3 Train Meta-Learner
+
+```{r train-meta-learner}
+# Train meta-learner (Level 1) on base model predictions
+meta_model <- train(
+  actual ~ .,
+  data = meta_train,
+  method = "multinom",
+  trControl = trainControl(method = "cv", number = 5),
+  trace = FALSE
+)
+
+meta_model
+```
+
+The meta-learner is a multinomial logistic regression that learns optimal weights for combining base model predictions. It's trained on the cross-validated predictions from all three base models.
+
+### 12.4 Generate Test Set Meta-Features
+
+```{r stacking-test-predictions}
+# Generate predictions on test set from each base model
+meta_test <- data.frame(
+  nb_AtRisk = nb_prob$At_Risk,
+  nb_Healthy = nb_prob$Healthy,
+  nb_Stressed = nb_prob$Stressed,
+  multinom_AtRisk = multinom_prob$At_Risk,
+  multinom_Healthy = multinom_prob$Healthy,
+  multinom_Stressed = multinom_prob$Stressed,
+  rf_AtRisk = rf_prob$At_Risk,
+  rf_Healthy = rf_prob$Healthy,
+  rf_Stressed = rf_prob$Stressed
+)
+
+head(meta_test)
+```
+
+For test predictions, we apply each base model to the test set to generate meta-features. These are then fed to the trained meta-learner.
+
+### 12.5 Stacked Ensemble Predictions
+
+```{r stacking-final-predictions}
+# Final predictions from stacked ensemble
+stacked_pred <- predict(meta_model, meta_test)
+stacked_prob <- predict(meta_model, meta_test, type = "prob")
+
+stacked_conf <- confusionMatrix(stacked_pred, test_data$mental_state)
+stacked_conf$table
+stacked_conf$overall["Accuracy"]
+stacked_conf$byClass[, c("Sensitivity", "Specificity", "Precision", "F1")]
+```
+
+The stacked ensemble combines the strengths of all base models through the learned meta-weights. It typically outperforms individual models and simple averaging because it learns which models to trust for different types of predictions.
+
+### 12.6 Simple Ensemble Methods for Comparison
+
+```{r simple-ensembles}
+# Majority Voting
+all_predictions <- data.frame(
+  NaiveBayes = as.character(nb_pred),
+  Multinomial = as.character(multinom_pred),
+  RandomForest = as.character(rf_pred),
+  stringsAsFactors = FALSE
+)
+
+majority_vote <- function(row) {
+  votes <- c(row["NaiveBayes"], row["Multinomial"], row["RandomForest"])
+  names(sort(table(votes), decreasing = TRUE))[1]
+}
+
+ensemble_pred_vote <- factor(apply(all_predictions, 1, majority_vote), 
+                              levels = levels(test_data$mental_state))
+ensemble_conf_vote <- confusionMatrix(ensemble_pred_vote, test_data$mental_state)
+
+# Probability Averaging
+classes <- levels(test_data$mental_state)
+prob_nb <- nb_prob[, classes]
+prob_multinom <- multinom_prob[, classes]
+prob_rf <- rf_prob[, classes]
+
+ensemble_prob_avg <- (prob_nb + prob_multinom + prob_rf) / 3
+ensemble_pred_avg <- factor(classes[apply(ensemble_prob_avg, 1, which.max)], levels = classes)
+ensemble_conf_avg <- confusionMatrix(ensemble_pred_avg, test_data$mental_state)
+
+# Weighted Averaging (by accuracy)
+w_nb <- nb_conf$overall["Accuracy"]
+w_mult <- multinom_conf$overall["Accuracy"]
+w_rf <- rf_conf$overall["Accuracy"]
+total_w <- w_nb + w_mult + w_rf
+
+ensemble_prob_weighted <- (as.numeric(w_nb) * as.matrix(prob_nb) + 
+                           as.numeric(w_mult) * as.matrix(prob_multinom) + 
+                           as.numeric(w_rf) * as.matrix(prob_rf)) / as.numeric(total_w)
+ensemble_pred_weighted <- factor(classes[apply(ensemble_prob_weighted, 1, which.max)], levels = classes)
+ensemble_conf_weighted <- confusionMatrix(ensemble_pred_weighted, test_data$mental_state)
+```
+
+For comparison, we implement three simple ensemble methods: (1) Majority voting - each model votes, majority wins, (2) Probability averaging - average predicted probabilities, (3) Weighted averaging - weight by individual model accuracy.
+
+### 12.7 Boosting (GBM)
+
+```{r boosting}
+gbm_model <- train(
+  mental_state ~ .,
+  data = train_data,
+  method = "gbm",
+  trControl = cv_control,
+  verbose = FALSE
+)
+
+gbm_pred <- predict(gbm_model, test_data)
+gbm_conf <- confusionMatrix(gbm_pred, test_data$mental_state)
+gbm_conf$table
+gbm_conf$overall["Accuracy"]
+```
+
+Gradient Boosting Machine builds trees sequentially, with each tree correcting errors of previous trees. This is another ensemble approach that often achieves excellent performance.
+
+### 12.8 Bagging (Bootstrap Aggregating)
+
+Bagging creates multiple versions of a predictor by training on bootstrap samples (random samples with replacement) and aggregating their predictions. This reduces variance and helps prevent overfitting.
+
+```{r bagging-explicit}
+# Explicit Bagging with Decision Trees using treebag method
+# This demonstrates bagging with homogeneous learners (all decision trees)
+
+bagged_tree_model <- train(
+  mental_state ~ .,
+  data = train_data,
+  method = "treebag",  # Bagged CART trees
+  trControl = cv_control,
+  nbagg = 50  # Number of bootstrap samples/trees
+)
+
+# Evaluate bagged model on test set
+bagged_pred <- predict(bagged_tree_model, test_data)
+bagged_conf <- confusionMatrix(bagged_pred, test_data$mental_state)
+
+bagged_conf$table
+bagged_conf$overall["Accuracy"]
+```
+
+Bagging with decision trees creates 50 bootstrap samples, trains a decision tree on each, and aggregates predictions through majority voting. This is a homogeneous ensemble (all base learners are the same algorithm). Note: Random Forest is an extension of bagging that also adds random feature selection at each split.
+
+### 12.9 Hyperparameter Tuning
+
+```{r hyperparameter-tuning}
+# Demonstrate hyperparameter tuning with Random Forest
+# Using grid search to find optimal mtry (number of variables at each split)
+
+tune_grid <- expand.grid(mtry = c(2, 4, 6, 8, 10))
+
+rf_tuned <- train(
+  mental_state ~ .,
+  data = train_data,
+  method = "rf",
+  trControl = cv_control,
+  tuneGrid = tune_grid,
+  ntree = 200
+)
+
+rf_tuned$results
+
+ggplot(rf_tuned$results, aes(x = mtry, y = Accuracy)) +
+  geom_line(color = "steelblue", size = 1) +
+  geom_point(color = "steelblue", size = 3) +
+  labs(title = "Random Forest Hyperparameter Tuning", 
+       x = "mtry (Variables per Split)", y = "Cross-Validation Accuracy") +
+  theme_minimal()
+
+rf_tuned$bestTune
+```
+
+Hyperparameter tuning uses grid search to find optimal model parameters. For Random Forest, we tune `mtry` (number of variables considered at each split). The optimal value maximizes cross-validation accuracy.
+
+### 12.10 Application of Ensemble to Make Predictions
+
+```{r ensemble-application}
+# Demonstrate applying the stacked ensemble to make predictions on new data
+# Using the test set as example of "new" unseen data
+
+# Step 1: Get base model predictions for new data
+new_data_example <- test_data[1:10, ]  # Take 10 examples
+
+# Get predictions from each base model
+new_nb_prob <- predict(nb_model, new_data_example, type = "prob")
+new_multinom_prob <- predict(multinom_model, test_scaled[1:10, ], type = "prob")
+new_rf_prob <- predict(rf_model, new_data_example, type = "prob")
+
+# Step 2: Create meta-features for the stacked ensemble
+new_meta_features <- data.frame(
+  nb_AtRisk = new_nb_prob$At_Risk,
+  nb_Healthy = new_nb_prob$Healthy,
+  nb_Stressed = new_nb_prob$Stressed,
+  multinom_AtRisk = new_multinom_prob$At_Risk,
+  multinom_Healthy = new_multinom_prob$Healthy,
+  multinom_Stressed = new_multinom_prob$Stressed,
+  rf_AtRisk = new_rf_prob$At_Risk,
+  rf_Healthy = new_rf_prob$Healthy,
+  rf_Stressed = new_rf_prob$Stressed
+)
+
+# Step 3: Apply stacked ensemble meta-learner
+final_predictions <- predict(meta_model, new_meta_features)
+final_probabilities <- predict(meta_model, new_meta_features, type = "prob")
+
+# Show results
+prediction_results <- data.frame(
+  Actual = new_data_example$mental_state,
+  Predicted = final_predictions,
+  Prob_AtRisk = round(final_probabilities$At_Risk, 3),
+  Prob_Healthy = round(final_probabilities$Healthy, 3),
+  Prob_Stressed = round(final_probabilities$Stressed, 3)
+)
+
+prediction_results
+```
+
+This demonstrates how to apply the stacked ensemble to make predictions on new, unseen data:
+1. First, generate predictions from each base model (Naive Bayes, Logistic Regression, Random Forest)
+2. Combine these predictions into meta-features
+3. Feed meta-features to the trained meta-learner
+4. Output final class predictions with probability estimates
+
+
+## Evaluation
+
+
+### 12.11 All Models Comparison
+
+```{r all-models-comparison}
+# Compare individual models and stacked ensemble
+all_models_comparison <- data.frame(
+  Model = c("Naive Bayes", "Multinomial Logistic", "Random Forest", 
+            "GBM (Boosting)", "Stacked Ensemble"),
+  Accuracy = c(
+    nb_conf$overall["Accuracy"],
+    multinom_conf$overall["Accuracy"],
+    rf_conf$overall["Accuracy"],
+    gbm_conf$overall["Accuracy"],
+    stacked_conf$overall["Accuracy"]
+  )
+)
+
+all_models_comparison$Accuracy <- round(all_models_comparison$Accuracy, 4)
+all_models_comparison <- all_models_comparison[order(-all_models_comparison$Accuracy), ]
+rownames(all_models_comparison) <- NULL
+
+all_models_comparison
+
+ggplot(all_models_comparison, aes(x = reorder(Model, Accuracy), y = Accuracy)) +
+  geom_bar(stat = "identity", fill = "steelblue", alpha = 0.8) +
+  geom_text(aes(label = round(Accuracy, 3)), hjust = -0.1, size = 3) +
+  coord_flip() +
+  labs(title = "Model Performance Comparison: Individual Models vs Stacked Ensemble", 
+       x = "Model", y = "Accuracy") +
+  theme_minimal() +
+  ylim(0, 1.1)
+
+best_model <- all_models_comparison$Model[1]
+best_individual <- all_models_comparison$Model[all_models_comparison$Model != "Stacked Ensemble"][1]
+```
+
+The comparison shows the 4 individual models (Naive Bayes, Multinomial Logistic Regression, Random Forest, GBM) compared against the Stacked Ensemble. The stacked ensemble uses a meta-learner to optimally combine base model predictions.
+
+## 13. Feature Importance Analysis
+
+```{r feature-importance-final, fig.height=7}
+rf_importance <- varImp(rf_model)
+plot(rf_importance, top = 15, main = "Random Forest - Feature Importance (Top 15)")
+
+imp_df <- rf_importance$importance
+imp_df$Variable <- rownames(imp_df)
+imp_df$Overall <- rowMeans(imp_df[, 1:3])
+imp_df <- imp_df[order(-imp_df$Overall), ]
+
+head(imp_df[, c("Variable", "Overall")], 10)
+```
+
+Feature importance from Random Forest shows which predictors most influence mental state classification. Screen time, social media usage, and engineered features like activity_sleep_ratio are among the top predictors.
+
+## 14. ROC Curves and AUC
+
+```{r roc-multiclass, fig.height=6}
+par(mfrow = c(1, 3))
+
+classes <- levels(test_data$mental_state)
+colors <- c("blue", "green", "red")
+auc_values <- numeric(length(classes))
+
+for (i in seq_along(classes)) {
+  class_name <- classes[i]
+  binary_truth <- ifelse(test_data$mental_state == class_name, 1, 0)
+  
+  roc_obj <- roc(binary_truth, rf_prob[, class_name], quiet = TRUE)
+  auc_values[i] <- auc(roc_obj)
+  
+  plot(roc_obj, 
+       col = colors[i], 
+       lwd = 2,
+       main = paste("ROC:", class_name, "vs Rest"),
+       print.auc = TRUE,
+       print.auc.y = 0.4,
+       ylim = c(0, 1),
+       xlim = c(1, 0))
+}
+
+par(mfrow = c(1, 1))
+
+auc_summary <- data.frame(
+  Class = classes,
+  AUC = round(auc_values, 4)
+)
+auc_summary
+mean(auc_values)
+```
+
+ROC curves show the trade-off between sensitivity and specificity for each class (one-vs-rest). AUC (Area Under Curve) quantifies discriminative ability - 0.5 is random, 1.0 is perfect. High AUC values indicate the model effectively separates classes.
+
+
+## Deployment
+
+## 15. Cross-Validation Results
+
+```{r cv-results}
+cv_results <- resamples(list(
+  "Naive_Bayes" = nb_model,
+  "Multinomial_LR" = multinom_model,
+  "Random_Forest" = rf_model,
+  "GBM" = gbm_model
+))
+
+summary(cv_results)
+
+bwplot(cv_results, metric = "Accuracy", main = "Cross-Validation Accuracy Comparison")
+```
+
+Cross-validation results show model performance stability across folds. 
+
+## 16. Conclusion
+
+### 16.1 Key Findings
+
+```{r conclusion}
+findings <- data.frame(
+  Finding = c(
+    "Best Individual Model",
+    "Best Overall Model", 
+    "Stacked Ensemble Performance",
+    "Top Predictive Feature"
+  ),
+  Result = c(
+    as.character(best_individual),
+    as.character(best_model),
+    paste0(round(stacked_conf$overall["Accuracy"] * 100, 1), "% accuracy"),
+    as.character(imp_df$Variable[1])
+  )
+)
+
+findings
+
+top_5_features <- head(imp_df$Variable, 5)
+top_5_features
+```
+
+**Summary:**
+
+1. **Best Individual Model:** Among the 4 base models (Naive Bayes, Multinomial Logistic, Random Forest, GBM), the results show which algorithm performed best on this dataset.
+
+2. **Stacked Ensemble:** The meta-learner successfully combined base model predictions, demonstrating the power of stacking.
+
+3. **Top Predictive Features:** After removing leakage variables, legitimate behavioral features (screen time, social media usage, physical activity) emerged as key predictors.
+
+4. **Key Insight:** Social media usage patterns and lifestyle factors can predict mental health status, though real-world applications would require more rigorous validation.
+
+
+
+### 16.2 Limitations
+
+1. Dataset appears synthetic with clear class boundaries (unusually high accuracy)
+2. Real mental health prediction typically achieves 60-80% accuracy
+3. Cross-sectional design limits causal inference
+4. No external validation dataset
+5. Model may not generalize to real clinical settings
+
+### 16.3 Future Work
+
+1. Validate on real-world clinical data
+2. Collect longitudinal data for temporal patterns
+3. Include additional predictors (social support, life events)
+4. Implement neural network approaches
+5. Develop interpretability tools for clinical use
+
